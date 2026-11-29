@@ -6,7 +6,7 @@ import os
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Dict, Iterator, Optional
 import torch
 import torch.optim as optim
@@ -47,9 +47,53 @@ def _debug_line(step: int, s: Dict[str, float]) -> str:
     return line
 
 
+def _item_len(it) -> int:
+    """Longest sequence in an item (DPO items are (chosen, rejected) pairs)."""
+    return max(len(s.token_ids) for s in (it if isinstance(it, tuple) else (it,)))
+
+
 def _forwarded_tokens(items) -> int:
     """Tokens the model runs over this step; DPO items are (chosen, rejected) pairs."""
     return sum(len(s.token_ids) for it in items for s in (it if isinstance(it, tuple) else (it,)))
+
+
+def _chunks(items, max_seqs: int, max_tokens: int):
+    """Pack length-sorted items into micro-batches within max_seqs and max_tokens padded tokens."""
+    if max_tokens <= 0:
+        return [items[i : i + max_seqs] for i in range(0, len(items), max_seqs)]
+    out, cur, longest = [], [], 0
+    for it in items:
+        n = _item_len(it)
+        longest = max(longest, n)
+        if cur and ((len(cur) + 1) * longest > max_tokens or len(cur) >= max_seqs):
+            out.append(cur)
+            cur, longest = [], n
+        cur.append(it)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _zero_adv(it):
+    """Copy of an item with advantage 0: forward-only filler."""
+    if isinstance(it, tuple):
+        return tuple(_zero_adv(x) for x in it)
+    return replace(it, advantages=0.0)
+
+
+def _split_n(chunks, n: int):
+    """Grow chunks to n (split the largest, else zero-advantage filler) so FSDP ranks match."""
+    while len(chunks) < n:
+        splittable = [i for i, c in enumerate(chunks) if len(c) > 1]
+        if not splittable:
+            filler = min((c[0] for c in chunks), key=_item_len)
+            chunks.append([_zero_adv(filler)])
+            continue
+        i = max(splittable, key=lambda j: len(chunks[j]) * _item_len(chunks[j][-1]))
+        c = chunks.pop(i)
+        mid = len(c) // 2
+        chunks[i:i] = [c[:mid], c[mid:]]
+    return chunks
 
 
 class Trainer:
@@ -170,11 +214,16 @@ class Trainer:
         total_loss = 0.0
         aux: Dict[str, float] = {}
         size = self.cfg.micro_batch_size
+        # Length-sorted: less padding, same step-wide gradient.
+        items = sorted(items, key=_item_len)
+        chunks = _chunks(items, size, self.cfg.micro_batch_tokens)
+        if len(chunks) < (n := int(dist.max_all(len(chunks)))):  # FSDP ranks must match
+            chunks = _split_n(chunks, n)
         scaler = self._scaler
-        for i in range(0, len(items), size):
+        for chunk in chunks:
             with self._autocast():
                 loss, extra = algo.loss(
-                    self.model, items[i : i + size],
+                    self.model, chunk,
                     n_seqs=n_seqs / world, n_tokens=n_tokens / world,
                     ref_model=self.ref_model,
                 )
@@ -226,7 +275,8 @@ class Trainer:
             if self.runtime is not None and cfg.sync_every and self.step % cfg.sync_every == 0:
                 with timer("sync"):
                     self.push_weights_to_runtime()
-                    self.policy_update()
+                dist.barrier()  # all ranks label the new policy version together
+                self.policy_update()
                 profiling.marker(f"weights v{self.step}")
             if cfg.ckpt_every and self.step % cfg.ckpt_every == 0:
                 with timer("ckpt"):
@@ -382,5 +432,6 @@ class Trainer:
         if "source" in ck.rank:
             self.source.load_state_dict(ck.rank["source"])
         # The runtime still holds the base weights; serve the resumed policy.
-        self.push_weights_to_runtime()
-        self.policy_update()
+        if self.runtime is not None:
+            self.push_weights_to_runtime()
+            self.policy_update()

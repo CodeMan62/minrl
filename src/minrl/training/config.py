@@ -13,6 +13,7 @@ class TrainerConfig:
     # --- train loop ---
     # memory knob only: one source batch is always exactly one optimizer step
     micro_batch_size: int = 4
+    micro_batch_tokens: int = 0
     max_grad_norm: float = 1.0
 
     # --- dist (FSDP2; see dist.shard) ---

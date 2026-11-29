@@ -77,7 +77,11 @@ def shard(
     if cpu_offload:
         kwargs["offload_policy"] = CPUOffloadPolicy()
 
-    blocks = set(getattr(model, "_no_split_modules", None) or ())
+    # Per-block sharding helps big models but adds a collective per layer; at
+    # 0.5B that overhead dominates. MINRL_FSDP_FLAT shards the whole model once.
+    blocks = () if os.environ.get("MINRL_FSDP_FLAT") else set(
+        getattr(model, "_no_split_modules", None) or ()
+    )
     for module in model.modules():
         if type(module).__name__ in blocks:
             fully_shard(module, **kwargs)
@@ -89,10 +93,17 @@ def shard(
 # --------------------------------------------------------------------------
 # collectives
 # --------------------------------------------------------------------------
+def _metric_device() -> torch.device:
+    """Collectives under NCCL need a CUDA tensor; gloo is happy on CPU."""
+    if not dist.is_initialized() or not torch.cuda.is_available():
+        return torch.device("cpu")
+    return torch.device("cuda", torch.cuda.current_device())
+
+
 def sum_all(*values: float) -> list[float]:
     if not dist.is_initialized():
         return list(values)
-    t = torch.tensor(values, dtype=torch.float64)
+    t = torch.tensor(values, dtype=torch.float32, device=_metric_device())
     dist.all_reduce(t, op=dist.ReduceOp.SUM)
     return t.tolist()
 
@@ -100,9 +111,17 @@ def mean_all(metrics: Dict[str, float]) -> Dict[str, float]:
     if not dist.is_initialized():
         return metrics
     keys = sorted(metrics)
-    t = torch.tensor([metrics[k] for k in keys], dtype=torch.float64)
+    t = torch.tensor([metrics[k] for k in keys], dtype=torch.float32, device=_metric_device())
     dist.all_reduce(t, op=dist.ReduceOp.AVG)
     return dict(zip(keys, t.tolist()))
+
+def max_all(value: float) -> float:
+    """Largest ``value`` on any rank (used to agree on a micro-batch count)."""
+    if not dist.is_initialized():
+        return value
+    t = torch.tensor([value], dtype=torch.float32, device=_metric_device())
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return t.item()
 
 def barrier() -> None:
     if dist.is_initialized():
