@@ -38,6 +38,7 @@ from minrl.training.algorithms import grpo
 from minrl.training.config import TrainerConfig
 from minrl.training.sources import RolloutSource
 from minrl.training.trainer import Trainer
+from minrl.utils.profiling import timer
 
 # ``enviornments`` lives at the repo root and is not an installed package.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -191,10 +192,13 @@ def main() -> None:
             f"loss={metrics.get('loss', float('nan')):+.4f} "
             f"grad={metrics.get('grad_norm', 0):.3f} "
             f"dropped={metrics.get('dropped_groups', 0):.0f} "
-            f"tokens={metrics.get('n_tokens', 0):.0f}"
+            f"tokens={metrics.get('n_tokens', 0):.0f} "
+            f"time={metrics['perf/step_time']:.1f}s (waiting {metrics['perf/wait_time_ratio']:.0%}) "
+            f"gen={metrics.get('perf/wait_time', 0):.1f}s"
         )
         if step % args.eval_every == 0 and step < args.iterations:
-            evals.append(evaluator.evaluate_sync(step=step))
+            with timer("eval"):
+                evals.append(evaluator.evaluate_sync(step=step))
 
     trainer.save(os.path.join(args.ckpt_dir, "final"))
     trainer.close()  # stops the rollout engine and drops the NCCL link to vLLM
