@@ -226,6 +226,7 @@ class Trainer:
             if self.runtime is not None and cfg.sync_every and self.step % cfg.sync_every == 0:
                 with timer("sync"):
                     self.push_weights_to_runtime()
+                    self.policy_update()
                 profiling.marker(f"weights v{self.step}")
             if cfg.ckpt_every and self.step % cfg.ckpt_every == 0:
                 with timer("ckpt"):
@@ -302,6 +303,11 @@ class Trainer:
         if cfg.sync_pause:
             self.runtime.resume()
 
+    def policy_update(self) -> None:
+        update = getattr(self.source, "on_policy_update", None)
+        if update is not None:
+            update(self.step)
+
     def _open_runtime_link(self) -> PyNcclCommunicator:
         """Rank 0 forms one NCCL group with the runtime's workers: itself as rank 0, them after."""
         cfg = self.cfg
@@ -377,3 +383,4 @@ class Trainer:
             self.source.load_state_dict(ck.rank["source"])
         # The runtime still holds the base weights; serve the resumed policy.
         self.push_weights_to_runtime()
+        self.policy_update()
