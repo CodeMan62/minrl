@@ -2,16 +2,77 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
+from minrl import profiling
 from minrl.agents.agent import BaseAgent
 from minrl.envs.env import env
 from minrl.types import Rollout, Step, RolloutRequest, Group
 
 Actor = Tuple[BaseAgent, env]  # one fresh, stateful (agent, env) pair
 
+_COUNTS = ("busy_s", "groups", "rollouts", "tokens", "latency_s")
+
+
+class RolloutStats:
+    """Generation time and volume, per step and for the run.
+
+    ``busy_s`` is wall-clock time with at least one group generating, including
+    time vLLM is paused for a weight sync; ``latency_s`` sums each group's own time.
+    """
+
+    def __init__(self):
+        self.step = dict.fromkeys(_COUNTS, 0.0)
+        self.run = dict.fromkeys(_COUNTS, 0.0)
+        self.step_max = self.run_max = 0.0  # slowest group's latency
+        self._active = 0
+        self._since = 0.0
+
+    def started(self) -> None:
+        if not self._active:
+            self._since = time.perf_counter()
+        self._active += 1
+
+    def finished(self, rollouts: Optional[List[Rollout]], latency: float) -> None:
+        self._active -= 1
+        if not self._active:
+            self._add("busy_s", time.perf_counter() - self._since)
+        if rollouts is None:  # cancelled or failed
+            return
+        self._add("groups", 1)
+        self._add("rollouts", len(rollouts))
+        self._add("tokens", sum(_sampled_tokens(r) for r in rollouts))
+        self._add("latency_s", latency)
+        self.step_max, self.run_max = max(self.step_max, latency), max(self.run_max, latency)
+
+    def _add(self, key: str, value: float) -> None:
+        self.step[key] += value
+        self.run[key] += value
+
+    def _flush(self) -> None:
+        """Count the busy stretch still running up to now."""
+        if self._active:
+            now = time.perf_counter()
+            self._add("busy_s", now - self._since)
+            self._since = now
+
+    def pop_step(self) -> Dict[str, float]:
+        self._flush()
+        step = {**self.step, "latency_max": self.step_max}
+        self.step, self.step_max = dict.fromkeys(_COUNTS, 0.0), 0.0
+        return step
+
+    def totals(self) -> Dict[str, float]:
+        self._flush()
+        return {**self.run, "latency_max": self.run_max}
+
+
+def _sampled_tokens(r: Rollout) -> int:
+    masks = [r.action_mask] if r.action_mask is not None else [s.action_mask for s in r.steps]
+    return sum(sum(m) for m in masks if m)
 
 
 class RolloutEngine:
@@ -43,6 +104,7 @@ class RolloutEngine:
         self._queue: "asyncio.Queue[tuple]" = asyncio.Queue(maxsize=max_queued or concurrency)
         self._requests: Dict[str, asyncio.Task] = {}
         self._closed = False
+        self.stats = RolloutStats()
 
     # ---- playing ---------------------------------------------------------
 
@@ -115,12 +177,24 @@ class RolloutEngine:
 
     async def _play(self, request_id: str, requests: List[RolloutRequest], started: int) -> None:
         """Play one request and queue its result; the put is what applies backpressure."""
-        try:
-            rollouts = await self.generate_rollout(requests)
-        except Exception as e:  # noqa: BLE001 -- handed to the consumer, not swallowed
-            await self._queue.put((request_id, started, None, e))
-            return
-        await self._queue.put((request_id, started, rollouts, None))
+        t0 = time.perf_counter()
+        self.stats.started()
+        rollouts = error = None
+        with profiling.span(f"group {request_id[:6]}", "rollouts", seed=requests[0].seed) as args:
+            try:
+                rollouts = await self.generate_rollout(requests)
+            except Exception as e:  # noqa: BLE001 -- handed to the consumer, not swallowed
+                error = e
+            finally:
+                latency = time.perf_counter() - t0
+                self.stats.finished(rollouts, latency)
+            if rollouts is not None:
+                tokens = sum(_sampled_tokens(r) for r in rollouts)
+                args.update(tokens=tokens, reward=sum(r.total_reward for r in rollouts) / len(rollouts))
+                if profiling.DEBUG >= 2:
+                    print(f"  rollout {request_id[:6]} {len(rollouts):3d} rollouts {tokens:7d} tok "
+                          f"{latency:6.2f}s {tokens / latency:6.0f} tok/s  reward {args['reward']:+.2f}")
+        await self._queue.put((request_id, started, rollouts, error))
 
     def _on_done(self, request_id: str) -> None:
         """Drop a finished request and start its replacement."""

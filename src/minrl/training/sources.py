@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import random
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from minrl.profiling import format_seconds
 from minrl.rollout_engine import Actor, Group, RolloutEngine
 from minrl.types import Batch, BatchSource
 
@@ -51,6 +53,7 @@ class RolloutSource(BatchSource):
             make, max_steps=max_steps, group_size=group_size, concurrency=concurrency,
             max_queued=max_queued, seed=seed,
         )
+        self._started = self._last_pop = time.perf_counter()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
@@ -74,8 +77,16 @@ class RolloutSource(BatchSource):
         short = n - len(kept)
         return kept + uniform[:short], uniform[short:]
 
+    async def _pop_stats(self) -> Dict[str, float]:
+        return self.engine.stats.pop_step()
+
+    async def _totals(self) -> Dict[str, float]:
+        return self.engine.stats.totals()
+
     def next_batch(self) -> Batch:
         groups, dropped = self._call(self._groups(self.groups_per_batch))
+        now = time.perf_counter()
+        gen, wall, self._last_pop = self._call(self._pop_stats()), now - self._last_pop, now
         staleness = [g.staleness for g in groups]
         # Kept groups are biased towards ~50% success; this is the policy's real rate.
         drawn = [r.total_reward for g in groups + dropped for r in g.rollouts]
@@ -86,8 +97,28 @@ class RolloutSource(BatchSource):
                 "staleness_max": float(max(staleness)),
                 "dropped_groups": float(len(dropped)),
                 "sampled_return": sum(drawn) / len(drawn),
+                **_rollout_perf(gen, wall),
             },
         )
+
+    def rollout_report(self) -> Tuple[str, Dict[str, float]]:
+        """Generation time since this source started, as a table and as summary metrics."""
+        t = self._call(self._totals())
+        wall = time.perf_counter() - self._started
+        busy, n = t["busy_s"], max(t["groups"], 1)
+        text = "\n".join([
+            f"\n==== rollouts (vLLM, overlaps training; {format_seconds(wall)} since the source started) ====",
+            f"  generating  {format_seconds(busy):>9}  {busy / wall:>6.1%}",
+            f"  idle        {format_seconds(max(wall - busy, 0.0)):>9}  {max(1 - busy / wall, 0.0):>6.1%}",
+            f"  {t['groups']:.0f} groups, {t['rollouts']:.0f} rollouts, {t['tokens']:.0f} tokens, "
+            f"{t['tokens'] / busy if busy else 0:.0f} tok/s while generating",
+            f"  group latency: mean {t['latency_s'] / n:.1f}s, max {t['latency_max']:.1f}s",
+        ])
+        return text, {
+            "perf/total_rollout_time": busy,
+            "perf/total_rollout_share": busy / wall,
+            "perf/total_rollout_tokens": t["tokens"],
+        }
 
     async def _cancel(self, request_id: str) -> bool:
         return self.engine.cancel(request_id)
@@ -117,6 +148,19 @@ class RolloutSource(BatchSource):
 
     def __exit__(self, *_) -> None:
         self.close()
+
+
+def _rollout_perf(gen: Dict[str, float], wall: float) -> Dict[str, float]:
+    """One step's generation metrics; ``wall`` is the time since the previous batch."""
+    busy, n = gen["busy_s"], max(gen["groups"], 1)
+    return {
+        "perf/rollout_time": busy,
+        "perf/rollout_idle_time": max(wall - busy, 0.0),
+        "perf/rollout_tokens": gen["tokens"],
+        "perf/rollout_tok_per_s": gen["tokens"] / busy if busy else 0.0,
+        "perf/rollout_latency_mean": gen["latency_s"] / n,
+        "perf/rollout_latency_max": gen["latency_max"],
+    }
 
 
 def _varies(group: Group) -> bool:
