@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -12,12 +13,43 @@ import torch.optim as optim
 from torch import nn
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.utils import StatelessProcessGroup
+from minrl.utils import profiling
 from minrl.inference.vllm_client import VLLMClient
 from minrl.loggers import Logger
+from minrl.utils.profiling import TIMER, timer
 from minrl.training import checkpoint, dist
 from minrl.training.algorithms import Algorithm
 from minrl.training.config import TrainerConfig
-from minrl.types import BatchSource
+from minrl.types import Batch, BatchSource
+
+#: timed phases of a step; ``eval`` is timed by the caller
+PHASES = ("wait", "train", "sync", "ckpt", "eval")
+
+
+def _perf(seconds: Dict[str, float], step_s: float, n_tokens: float) -> Dict[str, float]:
+    perf = {f"perf/{k}_time": v for k, v in seconds.items()}
+    perf["perf/step_time"] = step_s
+    perf["perf/wait_time_ratio"] = seconds.get("wait", 0.0) / step_s if step_s > 0 else 0.0
+    perf["perf/tok_per_s"] = n_tokens / step_s if step_s > 0 else 0.0
+    if seconds.get("train"):
+        perf["perf/train_tok_per_s"] = n_tokens / seconds["train"]
+    return perf
+
+
+def _debug_line(step: int, s: Dict[str, float]) -> str:
+    """DEBUG=1: one step at a glance."""
+    line = (
+        f"*** step {step:>5} {s['perf/step_time']:7.2f}s | "
+        f"wait {s.get('perf/wait_time', 0):6.2f}s  train {s.get('perf/train_time', 0):6.2f}s  "
+        f"sync {s.get('perf/sync_time', 0):5.2f}s | "
+        f"{s.get('perf/train_tok_per_s', 0):7.0f} tok/s  {s.get('perf/train_tflops', 0):5.1f} TFLOPS"
+    )
+    return line
+
+
+def _forwarded_tokens(items) -> int:
+    """Tokens the model runs over this step; DPO items are (chosen, rejected) pairs."""
+    return sum(len(s.token_ids) for it in items for s in (it if isinstance(it, tuple) else (it,)))
 
 
 class Trainer:
@@ -57,6 +89,8 @@ class Trainer:
                 "and let `mixed_precision` pick the compute dtype.",
                 stacklevel=2,
             )
+        self._n_params = sum(p.numel() for p in model.parameters())  # for perf/train_tflops
+        self._fwd_tokens = 0
         self.model = self._shard(model)
         # FSDP applies `mixed_precision` itself; unsharded, autocast does it.
         sharded = dist.will_shard(config.strategy)
@@ -96,10 +130,14 @@ class Trainer:
         )
 
     def train_step(self) -> Dict[str, float]:
-        algo = self.algorithm
         # 1. collect experience -- fresh rollouts, or the next slice of a dataset
-        batch = self.source.next_batch()
+        with timer("wait"):
+            batch = self.source.next_batch()
+        with timer("train"):
+            return self._update(batch)
 
+    def _update(self, batch: Batch) -> Dict[str, float]:
+        algo = self.algorithm
         # 2. credit assignment -- rewards become the weight each token carries
         items, metrics = algo.estimator(batch)
         metrics = {**{k: float(v) for k, v in batch.meta.items() if isinstance(v, (int, float))}, **metrics}
@@ -110,6 +148,7 @@ class Trainer:
             len(items), metrics["n_tokens"], metrics.get("n_live", len(items))
         )
         metrics["n_tokens"], metrics["n_seqs"] = n_tokens, n_seqs
+        self._fwd_tokens = 0
         if not n_live:
             # Nothing to learn from: an all-zero-advantage batch. Stepping
             # anyway would still drift the weights via momentum/weight decay.
@@ -120,6 +159,7 @@ class Trainer:
                 "every rank must forward under FSDP"
             )
 
+        self._fwd_tokens = _forwarded_tokens(items)
         # 3. loss + backward, one micro-batch at a time.  FSDP *averages*
         #    gradients across ranks, so each rank normalizes by its 1/world
         #    share of the global counts: the average then equals the gradient
@@ -170,24 +210,54 @@ class Trainer:
         return torch.autocast("cuda", dtype=self._amp_dtype)
 
     def train(self, num_steps: int) -> Iterator[Dict[str, float]]:
-        """Run until ``self.step == num_steps``; resumes from a loaded checkpoint."""
+        """Run until ``self.step == num_steps``; resumes from a loaded checkpoint.
+
+        Each step also reports ``perf/*`` timings; at the end rank 0 prints the time by phase.
+        """
         cfg = self.cfg
+        first = self.step
+        TIMER.reset()
+        start = last = time.perf_counter()
         while self.step < num_steps:
             self.step += 1
             stats = self.train_step()
             self.tokens += int(stats["n_tokens"])
             self.sequences += int(stats["n_seqs"])
             if self.runtime is not None and cfg.sync_every and self.step % cfg.sync_every == 0:
-                self.push_weights_to_runtime()
+                with timer("sync"):
+                    self.push_weights_to_runtime()
+                profiling.marker(f"weights v{self.step}")
             if cfg.ckpt_every and self.step % cfg.ckpt_every == 0:
-                self.save()
-            stats = {**stats, "step": float(self.step), "tokens": float(self.tokens)}
+                with timer("ckpt"):
+                    self.save()
+            now = time.perf_counter()
+            perf = _perf(TIMER.pop_step(), now - last, stats["n_tokens"])
+            last = now
+            if "perf/train_time" in perf:
+                perf["perf/train_tflops"] = 6 * self._n_params * self._fwd_tokens / perf["perf/train_time"] / 1e12
+            stats = {**stats, **perf, "step": float(self.step), "tokens": float(self.tokens)}
+            if profiling.DEBUG and dist.is_main():
+                print(_debug_line(self.step, stats))
             if self.logger and dist.is_main() and cfg.log_every and self.step % cfg.log_every == 0:
                 self.logger.log(
-                    {f"{cfg.log_prefix}/{k}": v for k, v in stats.items() if k != "step"},
+                    {(k if k.startswith("perf/") else f"{cfg.log_prefix}/{k}"): v
+                     for k, v in stats.items() if k != "step"},
                     step=self.step,
                 )
             yield stats
+        if dist.is_main() and self.step > first:
+            self._report_time(time.perf_counter() - start, first)
+
+    def _report_time(self, wall: float, first: int) -> None:
+        print(f"\n==== time by phase (rank 0, steps {first + 1}-{self.step}) ====")
+        print(TIMER.summary(wall, PHASES))
+        if self.logger:
+            totals = TIMER.totals()
+            self.logger.log_summary({
+                "perf/total_wall_time": wall,
+                **{f"perf/total_{k}_time": v for k, v in totals.items()},
+                **{f"perf/total_{k}_share": totals.get(k, 0.0) / wall for k in PHASES},
+            })
 
     # ---- weight sync ----------------------------------------------------
 

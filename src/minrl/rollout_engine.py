@@ -1,6 +1,7 @@
 """RolloutEngine: plays rollouts, and schedules many of them at once."""
 from __future__ import annotations
 
+import time
 import asyncio
 import uuid
 from dataclasses import dataclass
@@ -9,8 +10,14 @@ from typing import Callable, Dict, List, Optional, Tuple
 from minrl.agents.agent import BaseAgent
 from minrl.envs.env import env
 from minrl.types import Rollout, Step, RolloutRequest, Group
+from minrl.utils import profiling
 
 Actor = Tuple[BaseAgent, env]  # one fresh, stateful (agent, env) pair
+
+
+def _sampled_tokens(r: Rollout) -> int:
+    masks = [r.action_mask] if r.action_mask is not None else [s.action_mask for s in r.steps]
+    return sum(sum(m) for m in masks if m)
 
 
 
@@ -115,12 +122,21 @@ class RolloutEngine:
 
     async def _play(self, request_id: str, requests: List[RolloutRequest], started: int) -> None:
         """Play one request and queue its result; the put is what applies backpressure."""
-        try:
-            rollouts = await self.generate_rollout(requests)
-        except Exception as e:  # noqa: BLE001 -- handed to the consumer, not swallowed
-            await self._queue.put((request_id, started, None, e))
-            return
-        await self._queue.put((request_id, started, rollouts, None))
+        t0 = time.perf_counter()
+        rollouts = error = None
+        with profiling.span(f"group {request_id[:6]}", "rollouts", seed=requests[0].seed) as args:
+            try:
+                rollouts = await self.generate_rollout(requests)
+            except Exception as e:  # noqa: BLE001 -- handed to the consumer, not swallowed
+                error = e
+            latency = time.perf_counter() - t0
+            if rollouts is not None:
+                tokens = sum(_sampled_tokens(r) for r in rollouts)
+                args.update(tokens=tokens, reward=sum(r.total_reward for r in rollouts) / len(rollouts))
+                if profiling.DEBUG >= 2:
+                    print(f"  rollout {request_id[:6]} {len(rollouts):3d} rollouts {tokens:7d} tok "
+                          f"{latency:6.2f}s {tokens / latency:6.0f} tok/s  reward {args['reward']:+.2f}")
+        await self._queue.put((request_id, started, rollouts, error))
 
     def _on_done(self, request_id: str) -> None:
         """Drop a finished request and start its replacement."""

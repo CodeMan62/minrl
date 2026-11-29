@@ -4,6 +4,7 @@ import json
 import re
 from typing import Callable, Dict, List, Optional
 
+from minrl.utils import profiling
 from minrl.agents.agent import BaseAgent
 from minrl.inference.chat_template import HFChatTemplate, Message
 from minrl.inference.client import InferenceClient
@@ -85,13 +86,16 @@ class LLMAgent(BaseAgent):
 
     async def _generate(self, ids: List[int], max_tokens: int):
         eos_token_id = self.template.tokenizer.eos_token_id
-        return await self.client.complete_tokens(
-            ids,
-            max_tokens=max_tokens,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            stop_token_ids=[eos_token_id] if eos_token_id is not None else None,
-        )
+        with profiling.span("generate", "vllm", prompt_tokens=len(ids)) as args:
+            resp = await self.client.complete_tokens(
+                ids,
+                max_tokens=max_tokens,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                stop_token_ids=[eos_token_id] if eos_token_id is not None else None,
+            )
+            args.update(tokens=len(resp.token_idx), finish=resp.finish_reason)
+        return resp
 
     async def _call_tool(self, raw: str) -> str:
         # Failures come back as text, not exceptions; sync tools run in a thread so they never stall the loop.
