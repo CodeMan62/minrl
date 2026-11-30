@@ -39,7 +39,7 @@ async def health(request: Request) -> dict:
         "status": "ok",
         "model": state.args.model,
         "dtype": str(state.vllm_config.model_config.dtype),
-        "world_size": state.vllm_config.parallel_config.world_size,
+        "world_size": state.vllm_config.parallel_config.world_size_across_dp,
         "weight_version": await state.engine_client.get_weight_version(),
     }
 

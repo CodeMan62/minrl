@@ -15,9 +15,11 @@ class WeightSyncWorkerExtension:
     weight_sync_group: Optional[PyNcclCommunicator] = None
 
     def init_weight_sync(self, host: str, port: int, world_size: int) -> None:
-        pg = StatelessProcessGroup.create(
-            host=host, port=port, rank=1 + get_world_group().rank, world_size=world_size
-        )
+        # trainer is rank 0; dense DP engines each restart world rank at 0, so offset by DP index
+        pc = self.parallel_config
+        local = get_world_group().rank_in_group % pc.world_size
+        rank = 1 + pc.data_parallel_index * pc.world_size + local
+        pg = StatelessProcessGroup.create(host=host, port=port, rank=rank, world_size=world_size)
         self.weight_sync_group = PyNcclCommunicator(pg, device=self.device)
 
     def receive_weights(self, weights: List[ParamMeta]) -> None:
