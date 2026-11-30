@@ -3,6 +3,7 @@ Start the server on GPU 0 first::
 
     CUDA_VISIBLE_DEVICES=0 vllm_server Qwen/Qwen2.5-0.5B-Instruct \\
         --gpu-memory-utilization 0.7
+Use --data-parallel-size=n for n number of gpus(n>2)
 
 Then train on GPU 1::
 
@@ -42,6 +43,7 @@ from minrl.loggers import make_logger
 from minrl.training import dist
 from minrl.training.algorithms import grpo
 from minrl.training.config import TrainerConfig
+from minrl.training.process_source import ProcessSource
 from minrl.training.trainer import Trainer
 from minrl.utils.profiling import timer
 from minrl.utils.utils import load_path
@@ -64,13 +66,15 @@ def parse_args() -> argparse.Namespace:
                    help="questions per optimizer step; one group of --group-size answers each")
     p.add_argument("--keep-uniform", dest="drop_uniform", action="store_false",
                    help="keep groups whose answers all scored the same (zero advantage)")
-    p.add_argument("--lr", type=float, default=1e-6)
+    p.add_argument("--lr", type=float, default=3e-6)
     p.add_argument("--adam-eps", type=float, default=1e-8)
     p.add_argument("--max-new-tokens", type=int, default=1024)
     p.add_argument("--micro-batch-size", type=int, default=1,
                    help="memory knob only; the step's gradient is the same at any size")
     p.add_argument("--micro-batch-tokens", type=int, default=0,
                    help="also cap padded tokens per micro-batch (0 = count only)")
+    p.add_argument("--no-fused-head", dest="fused_head", action="store_false",
+                   help="materialize full [B, T, V] logits instead of the chunked fused LM head")
     p.add_argument("--activation-checkpointing", action="store_true",
                    help="trade compute for memory on small training GPUs")
     p.add_argument("--max-grad-norm", type=float, default=1.0)
@@ -189,7 +193,8 @@ def main() -> None:
 
     trainer = Trainer(
         model,
-        algorithm=grpo(clip_eps=args.clip_eps, group_size=args.group_size),
+        algorithm=grpo(clip_eps=args.clip_eps, group_size=args.group_size,
+                       fused_head=args.fused_head),
         source=source,
         config=TrainerConfig(
             lr=args.lr,
@@ -241,7 +246,8 @@ def main() -> None:
             f"dropped={metrics.get('dropped_groups', 0):.0f} "
             f"tokens={metrics.get('n_tokens', 0):.0f} "
             f"time={metrics['perf/step_time']:.1f}s (waiting {metrics['perf/wait_time_ratio']:.0%}) "
-            f"gen={metrics.get('perf/rollout_time', 0):.1f}s"
+            f"train={metrics.get('perf/train_time', 0):.2f}s "
+            f"peak_mem={metrics.get('perf/peak_mem_gb', 0):.2f}GB"
         )
         if step % args.eval_every == 0 and step < args.iterations:
             with timer("eval"):
