@@ -5,6 +5,7 @@ import torch
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence as Seq, Tuple
 import torch.nn.functional as F
+from minrl.training import fused_head
 from minrl.training.estim import Sequence
 
 Aux = Dict[str, float]
@@ -45,6 +46,26 @@ def forward(model, p: Packed) -> Tuple[torch.Tensor, torch.Tensor]:
     # -cross_entropy is the realized token's logprob, without a [B, T, V] log_softmax.
     return logits, -F.cross_entropy(logits.float().transpose(1, 2), p.targets, reduction="none")
 
+def head_inputs(model, p: Packed) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(hidden [N, D], targets [N], head weight [V, D])`` at the N action positions."""
+    with fused_head.hidden_states(model) as weight:
+        hidden = model(input_ids=p.ids, attention_mask=p.attn).logits[:, :-1]
+    sel = p.mask.bool()
+    return hidden[sel], p.targets[sel], weight()
+
+def logprobs(model, p: Packed) -> torch.Tensor:
+    """Logprob of each target ``[B, T-1]``, 0 off action tokens, no grad."""
+    with torch.no_grad():
+        h, y, w = head_inputs(model, p)
+        return scatter_actions(fused_head.logprobs(h, w, y)[0], p.mask)
+
+def use_fused_head(p: Packed, enabled: bool) -> bool:
+    return enabled and p.ids.is_cuda
+
+def scatter_actions(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """``[N]`` action-token values -> ``[B, T-1]``, zero elsewhere."""
+    return torch.zeros(mask.shape, dtype=x.dtype, device=x.device).masked_scatter(mask.bool(), x)
+
 def entropy(logits: torch.Tensor) -> torch.Tensor:
     """Per-row entropy in nats."""
     logits = logits.float()
@@ -80,6 +101,7 @@ class PolicyLoss:
         self, *, agg: Optional[str] = None, max_tokens: Optional[int] = None,
         tis: bool = False, icepop: bool = False, kl_coef: float = 0.0, ent_coef: float = 0.0,
         tis_cap: float = 2.0, icepop_low: float = 0.5, icepop_high: float = 5.0,
+        fused_head: bool = True,
     ):
         if agg is not None:
             self.agg = agg
@@ -89,21 +111,57 @@ class PolicyLoss:
         self.tis, self.icepop = tis, icepop
         self.kl_coef, self.ent_coef = kl_coef, ent_coef
         self.tis_cap, self.icepop_low, self.icepop_high = tis_cap, icepop_low, icepop_high
+        self.fused_head = fused_head
 
     def objective(
-        self, logp: torch.Tensor, ratio: torch.Tensor, p: Packed, n_tokens: float, aux: Aux,
+        self, logp: torch.Tensor, ratio: torch.Tensor, p: Packed, n_tokens: float,
+        aux: Optional[Aux],
     ) -> torch.Tensor:
-        """Per-token term to maximize, ``[B, T-1]``."""
+        """Per-token term to maximize, ``[B, T-1]``; must be elementwise in ``logp`` (fused head)."""
         raise NotImplementedError
 
     def __call__(
         self, model, seqs: Seq[Sequence], *, n_seqs: float, n_tokens: float, ref_model=None, **_,
     ) -> Tuple[torch.Tensor, Aux]:
         p = pack(seqs, next(model.parameters()).device)
+        fused = use_fused_head(p, self.fused_head)
+        ref_logp = None
+        if self.kl_coef:
+            if ref_model is None:
+                raise ValueError("kl_coef > 0 needs ref_model=<frozen policy>")
+            with torch.no_grad():
+                ref_logp = logprobs(ref_model, p) if fused else forward(ref_model, p)[1]
+        kw = dict(p=p, n_seqs=n_seqs, n_tokens=n_tokens, ref_logp=ref_logp)
+        aux: Aux = {}
+
+        if fused:
+            h, y, w = head_inputs(model, p)
+            loss, logp, ent, _ = fused_head.fused_loss(
+                h, w, y, lambda lp, en: self.compute_loss(scatter_actions(lp, p.mask), scatter_actions(en, p.mask), **kw),
+                ent_grad=bool(self.ent_coef),
+            )
+            with torch.no_grad():  # metrics only
+                self.compute_loss(scatter_actions(logp, p.mask), scatter_actions(ent, p.mask), aux=aux, **kw)
+            return loss, aux
+
         logits, logp = forward(model, p)
+        # entropy: a metric always, a bonus with ent_coef; only action tokens are scored
+        sel = p.mask.bool()
+        ent = torch.zeros_like(p.mask)
+        if self.ent_coef:
+            ent[sel] = entropy(logits[sel])
+        else:
+            with torch.no_grad():
+                ent[sel] = torch.cat([entropy(c) for c in logits[sel].split(ENTROPY_CHUNK)])
+        return self.compute_loss(logp, ent, aux=aux, **kw), aux
+
+    def compute_loss(
+        self, logp: torch.Tensor, ent: torch.Tensor, *, p: Packed, n_seqs: float, n_tokens: float,
+        ref_logp: Optional[torch.Tensor], aux: Optional[Aux] = None,
+    ) -> torch.Tensor:
+        """This micro-batch's loss from ``logp`` and entropy ``[B, T-1]``."""
         corrected = self.tis or self.icepop
         ratio = torch.exp(logp - (logp.detach() if corrected else p.old_logp))
-        aux: Aux = {}
         surrogate = self.objective(logp, ratio, p, n_tokens, aux)
 
         # tis / icepop: detached weight pi_old / pi_rollout for the trainer/sampler mismatch
@@ -111,41 +169,33 @@ class PolicyLoss:
             iw = torch.exp(logp - p.old_logp).detach()
             if self.tis:
                 surrogate = surrogate * iw.clamp(max=self.tis_cap)
-                aux["tis"] = _masked_mean(iw, p.mask, n_tokens)
-                aux["tis_frac"] = _masked_mean((iw > self.tis_cap).float(), p.mask, n_tokens)
-                aux["tis_mean"] = _masked_mean((iw - 1).abs(), p.mask, n_tokens)
+                if aux is not None:
+                    aux["tis"] = _masked_mean(iw, p.mask, n_tokens)
+                    aux["tis_frac"] = _masked_mean((iw > self.tis_cap).float(), p.mask, n_tokens)
+                    aux["tis_mean"] = _masked_mean((iw - 1).abs(), p.mask, n_tokens)
             if self.icepop:
                 keep = (iw >= self.icepop_low) & (iw <= self.icepop_high)
                 surrogate = surrogate * torch.where(keep, iw, 0.0)
-                aux["icepop"] = _masked_mean(iw, p.mask, n_tokens)
-                aux["icepop_frac"] = _masked_mean((~keep).float(), p.mask, n_tokens)
-                aux["icepop_mean"] = _masked_mean((iw - 1).abs(), p.mask, n_tokens)
+                if aux is not None:
+                    aux["icepop"] = _masked_mean(iw, p.mask, n_tokens)
+                    aux["icepop_frac"] = _masked_mean((~keep).float(), p.mask, n_tokens)
+                    aux["icepop_mean"] = _masked_mean((iw - 1).abs(), p.mask, n_tokens)
 
-        # entropy: a metric always, a bonus with ent_coef; only action tokens are scored
-        sel = p.mask.bool()
-        ent = torch.zeros_like(p.mask)
         if self.ent_coef:
-            ent[sel] = entropy(logits[sel])
             surrogate = surrogate + self.ent_coef * ent
-        else:
-            with torch.no_grad():
-                ent[sel] = torch.cat([entropy(c) for c in logits[sel].split(ENTROPY_CHUNK)])
-        aux["entropy"] = _masked_mean(ent, p.mask, n_tokens)
+        if aux is not None:
+            aux["entropy"] = _masked_mean(ent, p.mask, n_tokens)
 
-        if self.kl_coef:
-            if ref_model is None:
-                raise ValueError("kl_coef > 0 needs ref_model=<frozen policy>")
-            with torch.no_grad():
-                ref_logp = forward(ref_model, p)[1]
+        if ref_logp is not None:
             # Schulman's k3: unbiased and non-negative per sample, unlike the naive -d.
             d = ref_logp - logp
             kl = torch.exp(d) - d - 1.0
             surrogate = surrogate - self.kl_coef * kl
-            aux["kl"] = _masked_mean(kl, p.mask, n_tokens)
+            if aux is not None:
+                aux["kl"] = _masked_mean(kl, p.mask, n_tokens)
 
-        loss = -reduce(surrogate, p.mask, agg=self.agg, n_seqs=n_seqs, n_tokens=n_tokens,
+        return -reduce(surrogate, p.mask, agg=self.agg, n_seqs=n_seqs, n_tokens=n_tokens,
                        max_tokens=self.max_tokens)
-        return loss, aux
 
 class PPOClip(PolicyLoss):
     """PPO clip ``min(rho * A, clip(rho, 1-eps, 1+eps) * A)``, for GRPO and Dr. GRPO."""
@@ -158,7 +208,8 @@ class PPOClip(PolicyLoss):
 
     def objective(self, logp, ratio, p, n_tokens, aux):
         a, eps = p.adv, self.clip_eps
-        aux["clip_frac"] = _clip_frac(ratio, p.mask, n_tokens, eps, eps)
+        if aux is not None:
+            aux["clip_frac"] = _clip_frac(ratio, p.mask, n_tokens, eps, eps)
         return torch.minimum(ratio * a, ratio.clamp(1 - eps, 1 + eps) * a)
 
 class CISPO(PolicyLoss):
@@ -171,7 +222,8 @@ class CISPO(PolicyLoss):
         self.eps_low, self.eps_high = eps_low, eps_high
 
     def objective(self, logp, ratio, p, n_tokens, aux):
-        aux["clip_frac"] = _clip_frac(ratio, p.mask, n_tokens, self.eps_low, self.eps_high)
+        if aux is not None:
+            aux["clip_frac"] = _clip_frac(ratio, p.mask, n_tokens, self.eps_low, self.eps_high)
         return ratio.clamp(1 - self.eps_low, 1 + self.eps_high).detach() * p.adv * logp
 
 class ScoreFunction(PolicyLoss):
@@ -186,11 +238,21 @@ class ScoreFunction(PolicyLoss):
 class CrossEntropy:
     """SFT: maximize ``log pi`` of the demonstration tokens."""
 
-    def __init__(self, *, agg: str = "token-mean"):
+    def __init__(self, *, agg: str = "token-mean", fused_head: bool = True):
         self.agg = agg
+        self.fused_head = fused_head
 
     def __call__(self, model, seqs, *, n_seqs: float, n_tokens: float, **_) -> Tuple[torch.Tensor, Aux]:
         p = pack(seqs, next(model.parameters()).device)
+        if use_fused_head(p, self.fused_head):
+            h, y, w = head_inputs(model, p)
+            loss, _, ent, argmax = fused_head.fused_loss(
+                h, w, y, lambda lp, _en: -reduce(scatter_actions(lp, p.mask), p.mask, agg=self.agg,
+                                                  n_seqs=n_seqs, n_tokens=n_tokens),
+            )
+            aux = {"token_acc": (argmax == y).sum().item() / max(n_tokens, 1),
+                   "entropy": ent.sum().item() / max(n_tokens, 1)}
+            return loss, aux
         logits, logp = forward(model, p)
         with torch.no_grad():
             hits = (logits.argmax(dim=-1) == p.targets).float()
