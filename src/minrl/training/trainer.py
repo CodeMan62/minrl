@@ -96,6 +96,19 @@ def _split_n(chunks, n: int):
     return chunks
 
 
+def buckets(params, dtype: Optional[torch.dtype], max_bytes: int):
+    """Group ``(name, param)`` in order into ``(name, param, send dtype)`` buckets of one dtype, up to ``max_bytes``."""
+    out, size = [], 0
+    for name, p in params:
+        dt = dtype or p.dtype
+        nbytes = p.numel() * dt.itemsize
+        if not out or out[-1][0][2] != dt or (size + nbytes > max_bytes and out[-1]):
+            out.append([])
+            size = 0
+        out[-1].append((name, p, dt))
+        size += nbytes
+    return out
+
 class Trainer:
     """Trainer of minrl"""
     def __init__(
@@ -116,6 +129,9 @@ class Trainer:
         self.runtime = runtime
         self._runtime_link: Optional[PyNcclCommunicator] = None  # rank 0's NCCL group, opened on first push
         self._runtime_dtype: Optional[torch.dtype] = None  # what the runtime serves in; set with the link
+        self._push_exe = ThreadPoolExecutor(max_workers=1)  # background pushes, one at a time
+        self._push = None  # the in-flight background push (rank 0)
+        self._in_flight: Optional[int] = None  # its version (every rank)
         self.step = 0
         self.tokens = 0  # action tokens trained on so far, across every rank
         self.sequences = 0
@@ -177,81 +193,89 @@ class Trainer:
         # 1. collect experience -- fresh rollouts, or the next slice of a dataset
         with timer("wait"):
             batch = self.source.next_batch()
+        cuda = torch.cuda.is_available()
+        if cuda:
+            torch.cuda.reset_peak_memory_stats()
+
         with timer("train"):
-            return self._update(batch)
+            algo = self.algorithm
+            # 2. credit assignment -- rewards become the weight each token carries
+            items, metrics = algo.estimator(batch)
+            metrics = {**{k: float(v) for k, v in batch.meta.items() if isinstance(v, (int, float))}, **metrics}
 
-    def _update(self, batch: Batch) -> Dict[str, float]:
-        algo = self.algorithm
-        # 2. credit assignment -- rewards become the weight each token carries
-        items, metrics = algo.estimator(batch)
-        metrics = {**{k: float(v) for k, v in batch.meta.items() if isinstance(v, (int, float))}, **metrics}
-
-        # Counts over the whole step, across every rank.
-        world = dist.world_size()
-        n_seqs, n_tokens, n_live = dist.sum_all(
-            len(items), metrics["n_tokens"], metrics.get("n_live", len(items))
-        )
-        metrics["n_tokens"], metrics["n_seqs"] = n_tokens, n_seqs
-        self._fwd_tokens = 0
-        if not n_live:
-            # Nothing to learn from: an all-zero-advantage batch. Stepping
-            # anyway would still drift the weights via momentum/weight decay.
-            return {**metrics, "loss": 0.0, "grad_norm": 0.0, "skipped": 1.0}
-        if not items:
-            raise RuntimeError(
-                f"rank {dist.rank()} has no trainable sequences while others do; "
-                "every rank must forward under FSDP"
+            # Counts over the whole step, across every rank.
+            world = dist.world_size()
+            n_seqs, n_tokens, n_live = dist.sum_all(
+                len(items), metrics["n_tokens"], metrics.get("n_live", len(items))
             )
-
-        self._fwd_tokens = _forwarded_tokens(items)
-        # 3. loss + backward, one micro-batch at a time.  FSDP *averages*
-        #    gradients across ranks, so each rank normalizes by its 1/world
-        #    share of the global counts: the average then equals the gradient
-        #    of one loss over every sequence on every GPU.
-        self.model.train()
-        self.optimizer.zero_grad(set_to_none=True)
-
-        total_loss = 0.0
-        aux: Dict[str, float] = {}
-        size = self.cfg.micro_batch_size
-        # Length-sorted: less padding, same step-wide gradient.
-        items = sorted(items, key=_item_len)
-        chunks = _chunks(items, size, self.cfg.micro_batch_tokens)
-        if len(chunks) < (n := int(dist.max_all(len(chunks)))):  # FSDP ranks must match
-            chunks = _split_n(chunks, n)
-        scaler = self._scaler
-        for chunk in chunks:
-            with self._autocast():
-                loss, extra = algo.loss(
-                    self.model, chunk,
-                    n_seqs=n_seqs / world, n_tokens=n_tokens / world,
-                    ref_model=self.ref_model,
+            metrics["n_tokens"], metrics["n_seqs"] = n_tokens, n_seqs
+            self._fwd_tokens = 0
+            if not n_live:
+                # Nothing to learn from: an all-zero-advantage batch. Stepping
+                # anyway would still drift the weights via momentum/weight decay.
+                stats = {**metrics, "loss": 0.0, "grad_norm": 0.0, "skipped": 1.0}
+                if cuda:
+                    stats["perf/peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
+                return stats
+            if not items:
+                raise RuntimeError(
+                    f"rank {dist.rank()} has no trainable sequences while others do; "
+                    "every rank must forward under FSDP"
                 )
-            (scaler.scale(loss) if scaler else loss).backward()
-            total_loss += loss.item()
-            # Every metric is already divided by a step-wide count, so summing
-            # over micro-batches gives its value for the whole step.
-            for k, v in extra.items():
-                aux[k] = aux.get(k, 0.0) + v
 
-        # 4. update the policy
-        if scaler:
-            scaler.unscale_(self.optimizer)  # clip the true gradients, not the scaled ones
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            self.model.parameters(), self.cfg.max_grad_norm
-        )
-        if scaler:
-            scaler.step(self.optimizer)  # skips the step if any gradient overflowed
-            scaler.update()
-        else:
-            self.optimizer.step()
+            self._fwd_tokens = _forwarded_tokens(items)
+            # 3. loss + backward, one micro-batch at a time.  FSDP *averages*
+            #    gradients across ranks, so each rank normalizes by its 1/world
+            #    share of the global counts: the average then equals the gradient
+            #    of one loss over every sequence on every GPU.
+            self.model.train()
+            self.optimizer.zero_grad(set_to_none=True)
 
-        return {
-            **metrics,
-            **dist.mean_all({**aux, "loss": total_loss}),
-            "grad_norm": float(grad_norm),
-            "skipped": 0.0,
-        }
+            total_loss = 0.0
+            aux: Dict[str, float] = {}
+            size = self.cfg.micro_batch_size
+            # Length-sorted: less padding, same step-wide gradient.
+            items = sorted(items, key=_item_len)
+            chunks = _chunks(items, size, self.cfg.micro_batch_tokens)
+            if len(chunks) < (n := int(dist.max_all(len(chunks)))):  # FSDP ranks must match
+                chunks = _split_n(chunks, n)
+            scaler = self._scaler
+            for chunk in chunks:
+                with self._autocast():
+                    loss, extra = algo.loss(
+                        self.model, chunk,
+                        n_seqs=n_seqs / world, n_tokens=n_tokens / world,
+                        ref_model=self.ref_model,
+                    )
+                (scaler.scale(loss) if scaler else loss).backward()
+                total_loss += loss.item()
+                # Every metric is already divided by a step-wide count, so summing
+                # over micro-batches gives its value for the whole step.
+                for k, v in extra.items():
+                    aux[k] = aux.get(k, 0.0) + v
+
+            # 4. update the policy
+            if scaler:
+                scaler.unscale_(self.optimizer)  # clip the true gradients, not the scaled ones
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), self.cfg.max_grad_norm
+            )
+            if scaler:
+                scaler.step(self.optimizer)  # skips the step if any gradient overflowed
+                scaler.update()
+            else:
+                self.optimizer.step()
+
+            stats = {
+                **metrics,
+                **dist.mean_all({**aux, "loss": total_loss}),
+                "grad_norm": float(grad_norm),
+                "skipped": 0.0,
+            }
+
+        if cuda:
+            stats["perf/peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
+        return stats
 
     def _autocast(self):
         if self._amp_dtype is None:
@@ -273,10 +297,14 @@ class Trainer:
             self.tokens += int(stats["n_tokens"])
             self.sequences += int(stats["n_seqs"])
             if self.runtime is not None and cfg.sync_every and self.step % cfg.sync_every == 0:
+                # in the background the previous push is the newest one known to be served
+                served = self._in_flight if cfg.sync_async else self.step
                 with timer("sync"):
-                    self.push_weights_to_runtime()
+                    self.push_weights_to_runtime(background=cfg.sync_async)
+                self._in_flight = self.step if cfg.sync_async else None
                 dist.barrier()  # all ranks label the new policy version together
-                self.policy_update()
+                if served is not None:
+                    self.policy_update(served)
                 profiling.marker(f"weights v{self.step}")
             if cfg.ckpt_every and self.step % cfg.ckpt_every == 0:
                 with timer("ckpt"):
@@ -296,6 +324,7 @@ class Trainer:
                     step=self.step,
                 )
             yield stats
+        self.wait_for_push()
         if dist.is_main() and self.step > first:
             self._report_time(time.perf_counter() - start, first)
 
@@ -312,7 +341,8 @@ class Trainer:
 
     # ---- weight sync ----------------------------------------------------
 
-    def push_weights_to_runtime(self) -> None:
+    def push_weights_to_runtime(self, background: bool = False) -> None:
+        """Send the weights to the runtime; ``background`` returns once they are copied out."""
         if self.runtime is None:
             return
         params = list(self.model.named_parameters())
@@ -322,15 +352,30 @@ class Trainer:
                     dist.full_tensor(p)
             return
 
+        self.wait_for_push()
         if self._runtime_link is None:
             self._runtime_link = self._open_runtime_link()
         link, cfg = self._runtime_link, self.cfg
         # Send in the runtime's own dtype: fp32 master weights would double the
         # traffic only for vLLM to cast them down on arrival.
-        dtype = self._runtime_dtype
-        meta = [
-            (name, str(dtype or p.dtype).removeprefix("torch."), list(p.shape)) for name, p in params
-        ]
+        grouped = buckets(params, self._runtime_dtype, cfg.sync_bucket_mb * 2**20)
+        meta = [[(name, str(dt).removeprefix("torch."), list(p.shape)) for name, p, dt in b]
+                for b in grouped]
+        flats = []
+        with torch.no_grad():
+            for b in grouped:
+                flat = torch.empty(sum(p.numel() for _, p, _ in b), dtype=b[0][2], device=link.device)
+                for (_, p, _), dst in zip(b, flat.split([p.numel() for _, p, _ in b])):
+                    dst.copy_(dist.full_tensor(p).reshape(-1))  # copy_ casts to the bucket dtype
+                flats.append(flat)
+        copied = torch.cuda.current_stream(link.device).record_event()
+        if background:
+            self._push = self._push_exe.submit(self.send, flats, meta, str(self.step), copied)
+        else:
+            self.send(flats, meta, str(self.step), copied)
+
+    def send(self, flats, meta, version: str, copied: torch.cuda.Event) -> None:
+        cfg, link = self.cfg, self._runtime_link
         if cfg.sync_pause:
             self.runtime.pause(cfg.sync_pause)
         # The workers sit in receive_weights until the last broadcast lands,
@@ -338,25 +383,29 @@ class Trainer:
         # fails they stay stuck in NCCL, so never join the thread on the way out.
         exe = ThreadPoolExecutor(max_workers=1)
         try:
-            future = exe.submit(self.runtime.update_weights, meta, str(self.step))
-            stream = torch.cuda.current_stream(link.device)
-            with torch.no_grad():
-                for _, p in params:
-                    t = dist.full_tensor(p)
-                    if dtype is not None:
-                        t = t.to(dtype)
-                    link.broadcast(t.contiguous(), src=0, stream=stream)
-            stream.synchronize()
+            future = exe.submit(self.runtime.update_weights, meta, version)
+            stream = self._sync_stream
+            with torch.cuda.device(link.device):
+                stream.wait_event(copied)
+                for flat in flats:
+                    link.broadcast(flat, src=0, stream=stream)
+                stream.synchronize()
             future.result()
         finally:
             exe.shutdown(wait=False)
         if cfg.sync_pause:
             self.runtime.resume()
 
-    def policy_update(self) -> None:
+    def wait_for_push(self) -> None:
+        """Block until a background push has landed in the runtime (rank 0; a no-op elsewhere)."""
+        if self._push is not None:
+            push, self._push = self._push, None
+            push.result()
+
+    def policy_update(self, version: Optional[int] = None) -> None:
         update = getattr(self.source, "on_policy_update", None)
         if update is not None:
-            update(self.step)
+            update(self.step if version is None else version)
 
     def _open_runtime_link(self) -> PyNcclCommunicator:
         """Rank 0 forms one NCCL group with the runtime's workers: itself as rank 0, them after."""
@@ -375,10 +424,12 @@ class Trainer:
             )
             link = PyNcclCommunicator(pg, device=device)
             future.result()
+        self._sync_stream = torch.cuda.Stream(device)
         return link
 
     def close(self) -> None:
         """Release the batch source and the runtime link."""
+        self.wait_for_push()
         close = getattr(self.source, "close", None)
         if close is not None:
             close()

@@ -31,7 +31,9 @@ class TrainerConfig:
     sync_every: int = 1  # optimizer steps between pushes; 0 = never
     sync_host: str = "127.0.0.1"  # NCCL rendezvous the vLLM workers connect to
     sync_port: int = 29501
-    sync_pause: Optional[str] = "keep"
+    sync_pause: Optional[str] = "keep"  # vLLM pause mode during a push; None = update in flight
+    sync_bucket_mb: int = 512  # params per broadcast
+    sync_async: bool = False  # push in the background, overlapped with the next step
 
     # --- logging ---
     log_prefix: str = "train"
