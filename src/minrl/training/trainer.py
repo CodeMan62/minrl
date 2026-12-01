@@ -151,7 +151,8 @@ class Trainer:
             )
         self._n_params = sum(p.numel() for p in model.parameters())  # for perf/train_tflops
         self._fwd_tokens = 0
-        self.model = self._shard(model)
+        # gather(params) and reduce(grads) once
+        self.model = self._shard(model, keep_gathered=True)
         # FSDP applies `mixed_precision` itself; unsharded, autocast does it.
         sharded = dist.will_shard(config.strategy)
         device = next(model.parameters()).device
@@ -240,8 +241,10 @@ class Trainer:
             if len(chunks) < (n := int(dist.max_all(len(chunks)))):  # FSDP ranks must match
                 chunks = _split_n(chunks, n)
             scaler = self._scaler
-            for chunk in chunks:
+            for i, chunk in enumerate(chunks):
                 with self._autocast():
+                    # only true for i = 63 false for 0..62
+                    dist.accumulate(self.model, last=i == len(chunks) - 1)
                     loss, extra = algo.loss(
                         self.model, chunk,
                         n_seqs=n_seqs / world, n_tokens=n_tokens / world,

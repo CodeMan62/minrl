@@ -16,7 +16,7 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
-from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard, FSDPModule
 
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
@@ -59,6 +59,7 @@ def shard(
     mixed_precision: str = "bf16",
     cpu_offload: bool = False,
     reshard_after_forward: Optional[bool] = None,
+    keep_gathered: bool = False,
 ) -> nn.Module:
     if not will_shard(strategy):
         return model
@@ -76,6 +77,8 @@ def shard(
     )
     if cpu_offload:
         kwargs["offload_policy"] = CPUOffloadPolicy()
+    if keep_gathered:
+        kwargs["reshared_after_forward"] = False
 
     # Per-block sharding helps big models but adds a collective per layer; at
     # 0.5B that overhead dominates. MINRL_FSDP_FLAT shards the whole model once.
@@ -89,6 +92,13 @@ def shard(
         kwargs["reshard_after_forward"] = reshard_after_forward
     fully_shard(model, **kwargs)
     return model
+
+def accumulate(model: nn.Module, last: bool) -> None:
+    """Gradient accumulation under FSDP2: reduce grads and free the gathered params only after
+    the step's last micro-batch, so each step gathers once and reduces once. No-op unsharded."""
+    if isinstance(model, FSDPModule):
+        model.set_requires_gradient_sync(last)
+        model.set_reshard_after_backward(last)
 
 # --------------------------------------------------------------------------
 # collectives
