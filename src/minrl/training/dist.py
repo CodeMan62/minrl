@@ -78,7 +78,7 @@ def shard(
     if cpu_offload:
         kwargs["offload_policy"] = CPUOffloadPolicy()
     if keep_gathered:
-        kwargs["reshared_after_forward"] = False
+        kwargs["reshard_after_forward"] = False
 
     # Per-block sharding helps big models but adds a collective per layer; at
     # 0.5B that overhead dominates. MINRL_FSDP_FLAT shards the whole model once.
