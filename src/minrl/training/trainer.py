@@ -154,6 +154,7 @@ class Trainer:
         self.runtime = runtime
         self._runtime_link: Optional[PyNcclCommunicator] = None  # rank 0's NCCL group, opened on first push
         self._runtime_dtype: Optional[torch.dtype] = None  # what the runtime serves in; set with the link
+        self._dtype_shared = False  # _runtime_dtype sent to every rank (they cut the same sync buckets)
         self._push_exe = ThreadPoolExecutor(max_workers=1)  # background pushes, one at a time
         self._push = None  # the in-flight background push (rank 0)
         self._in_flight: Optional[int] = None  # its version (every rank)
@@ -383,35 +384,44 @@ class Trainer:
         if self.runtime is None:
             return
         params = list(self.model.named_parameters())
-        if not dist.is_main():
-            with torch.no_grad():
-                for _, p in params:
-                    dist.full_tensor(p)
-            return
-
-        self.wait_for_push()
-        if self._runtime_link is None:
-            self._runtime_link = self._open_runtime_link()
-        link, cfg = self._runtime_link, self.cfg
+        main = dist.is_main()
+        if main:
+            self.wait_for_push()
+            if self._runtime_link is None:
+                self._runtime_link = self._open_runtime_link()
+        if not self._dtype_shared:
+            # every rank must cut the same buckets; only rank 0 has asked the runtime its dtype
+            self._runtime_dtype = dist.broadcast_object(self._runtime_dtype)
+            self._dtype_shared = True
+        cfg = self.cfg
+        device = torch.device("cuda", torch.cuda.current_device())
         # Send in the runtime's own dtype: fp32 master weights would double the
         # traffic only for vLLM to cast them down on arrival.
         grouped = buckets(params, self._runtime_dtype, cfg.sync_bucket_mb * 2**20)
+
+        def gathered():
+            """Each bucket, flat, as it lands on rank 0: one gather per bucket, cast before the wire."""
+            with torch.no_grad():
+                for b in grouped:
+                    yield dist.gather_flat([p for _, p, _ in b], b[0][2], device)
+
+        if not main:
+            for _ in gathered():
+                pass
+            return
         meta = [[(name, str(dt).removeprefix("torch."), list(p.shape)) for name, p, dt in b]
                 for b in grouped]
-        flats = []
-        with torch.no_grad():
-            for b in grouped:
-                flat = torch.empty(sum(p.numel() for _, p, _ in b), dtype=b[0][2], device=link.device)
-                for (_, p, _), dst in zip(b, flat.split([p.numel() for _, p, _ in b])):
-                    dst.copy_(dist.full_tensor(p).reshape(-1))  # copy_ casts to the bucket dtype
-                flats.append(flat)
-        copied = torch.cuda.current_stream(link.device).record_event()
         if background:
+            flats = list(gathered())
+            copied = torch.cuda.current_stream(device).record_event()
             self._push = self._push_exe.submit(self.send, flats, meta, str(self.step), copied)
         else:
-            self.send(flats, meta, str(self.step), copied)
+            # gather bucket k+1 while bucket k is broadcast to the runtime
+            self.send(gathered(), meta, str(self.step))
 
-    def send(self, flats, meta, version: str, copied: torch.cuda.Event) -> None:
+    def send(self, flats, meta, version: str, copied: Optional[torch.cuda.Event] = None) -> None:
+        """Broadcast ``flats`` to the runtime. ``copied`` marks a ready list; without it each flat
+        is waited on as it is produced, so a generator's gathers overlap earlier broadcasts."""
         cfg, link = self.cfg, self._runtime_link
         if cfg.sync_pause:
             self.runtime.pause(cfg.sync_pause)
@@ -423,9 +433,14 @@ class Trainer:
             future = exe.submit(self.runtime.update_weights, meta, version)
             stream = self._sync_stream
             with torch.cuda.device(link.device):
-                stream.wait_event(copied)
+                if copied is not None:
+                    stream.wait_event(copied)
+                sent = []  # keep each flat alive until its broadcast has run
                 for flat in flats:
+                    if copied is None:
+                        stream.wait_event(torch.cuda.current_stream(link.device).record_event())
                     link.broadcast(flat, src=0, stream=stream)
+                    sent.append(flat)
                 stream.synchronize()
             future.result()
         finally:

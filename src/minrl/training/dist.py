@@ -1,6 +1,7 @@
 """for distributed training"""
 from __future__ import annotations
 
+import math
 import os
 from typing import Dict, Optional
 
@@ -140,6 +141,45 @@ def barrier() -> None:
 def full_tensor(p: torch.Tensor) -> torch.Tensor:
     """The whole parameter; for an FSDP shard this all-gathers, on every rank."""
     return p.full_tensor() if isinstance(p, DTensor) else p.data
+
+def broadcast_object(obj, src: int = 0):
+    """``obj`` from rank ``src`` on every rank (pickled; for small metadata)."""
+    if not dist.is_initialized():
+        return obj
+    box = [obj]
+    dist.broadcast_object_list(box, src=src)
+    return box[0]
+
+@torch.no_grad()
+def gather_flat(params, dtype: torch.dtype, device: torch.device) -> Optional[torch.Tensor]:
+    """Every param of ``params`` as one flat ``dtype`` tensor gathered to rank 0 (``None`` elsewhere)."""
+    w, main = world_size(), is_main()
+    # FSDP2 shards dim 0 like torch.chunk: ceil(rows / w) rows per rank, short or empty at the end.
+    span = [math.ceil(p.shape[0] / w) * (p.numel() // p.shape[0]) if isinstance(p, DTensor) and p.numel() else 0
+            for p in params]
+    n = sum(span)
+    out = torch.empty(sum(p.numel() for p in params), dtype=dtype, device=device) if main else None
+    if n:
+        send = torch.empty(n, dtype=dtype, device=device)
+        for p, piece in zip(params, send.split(span)):
+            if piece.numel():
+                local = p.to_local().reshape(-1)
+                piece[: local.numel()].copy_(local)  # casts; the tail stays padding
+        recv = torch.empty(w, n, dtype=dtype, device=device) if main else None
+        dist.gather(send, list(recv.unbind(0)) if main else None, dst=0)
+    if not main:
+        return None
+    off = 0
+    for p, k, dst in zip(params, span, out.split([p.numel() for p in params])):
+        if k:  # rank r's rows sit at r * k in the full param, padding only after the last real row
+            for r in range(w):
+                m = min(k, p.numel() - r * k)
+                if m > 0:
+                    dst[r * k : r * k + m].copy_(recv[r, off : off + m])
+            off += k
+        else:
+            dst.copy_(p.data.reshape(-1))
+    return out
 
 # --------------------------------------------------------------------------
 # checkpoint state: full (unsharded) on rank 0, whatever the wrapping
