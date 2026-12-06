@@ -199,7 +199,15 @@ class FullyAsyncRolloutSource(RolloutSource):
             },
         )
 
+    def prefetch(self) -> None:
+        if self._prefetched is None:
+            self._prefetched = self._call(self._batch())
+
     def next_batch(self) -> Batch:
+        if self._prefetched is not None:
+            batch, self._prefetched = self._prefetched, None
+            batch.meta["wait_s"] = 0.0
+            return batch
         start = time.monotonic()
         batch = self._call(self._batch())
         batch.meta["wait_s"] = time.monotonic() - start

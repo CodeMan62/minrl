@@ -58,6 +58,9 @@ class ProcessSource(BatchSource):
     def next_batch(self) -> Batch:
         return self._call("next_batch")
 
+    def prefetch(self) -> None:
+        self._call("prefetch")
+
     def on_policy_update(self, version: int) -> None:
         self._call("on_policy_update", version)
 

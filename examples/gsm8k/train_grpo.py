@@ -226,6 +226,12 @@ def main() -> None:
     # Train success rate over the last 20 steps, counting dropped groups too:
     # a far steadier learning signal than one step or a small eval.
     recent = []
+    warmup = getattr(source, "prefetch", None)
+    if warmup is not None:
+        t0 = time.perf_counter()
+        warmup()
+        if main:
+            print(f"rollout warmup: {time.perf_counter() - t0:.1f}s", flush=True)
     train_start = time.perf_counter()
     for metrics in trainer.train(num_steps=args.iterations):
         step = int(metrics["step"])

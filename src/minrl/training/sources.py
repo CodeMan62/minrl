@@ -47,6 +47,7 @@ class RolloutSource(BatchSource):
         self.groups_per_batch = batch_size // group_size
         self.drop_uniform = drop_uniform
         self.max_redraws = max_redraws
+        self._prefetched: Optional[Batch] = None  # filled by prefetch(), served by the next next_batch()
         self.engine = self._engine(
             make, max_steps=max_steps, group_size=group_size, concurrency=concurrency,
             max_queued=max_queued, seed=seed,
@@ -77,7 +78,7 @@ class RolloutSource(BatchSource):
         short = n - len(kept)
         return kept + uniform[:short], uniform[short:]
 
-    def next_batch(self) -> Batch:
+    def batch(self) -> Batch:
         groups, dropped = self._call(self._groups(self.groups_per_batch))
         staleness = [g.staleness for g in groups]
         # Kept groups are biased towards ~50% success; this is the policy's real rate.
@@ -91,6 +92,17 @@ class RolloutSource(BatchSource):
                 "sampled_return": sum(drawn) / len(drawn),
             },
         )
+
+    def prefetch(self) -> None:
+        """Collect the first batch now (before training starts); the next next_batch() serves it."""
+        if self._prefetched is None:
+            self._prefetched = self.batch()
+
+    def next_batch(self) -> Batch:
+        if self._prefetched is not None:
+            batch, self._prefetched = self._prefetched, None
+            return batch
+        return self.batch()
 
     async def _cancel(self, request_id: str) -> bool:
         return self.engine.cancel(request_id)

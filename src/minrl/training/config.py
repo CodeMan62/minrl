@@ -21,6 +21,10 @@ class TrainerConfig:
     mixed_precision: str = "bf16"  # bf16 | fp16 | fp32: compute dtype under FSDP
     cpu_offload: bool = False
     activation_checkpointing: bool = False
+    # load balancing
+    balance_ranks: bool = True
+    # FSDP: all-gather the step's params before waiting for its batch (hides the gather)
+    prefetch_params: bool = True
 
     # --- checkpointing ---
     ckpt_dir: Optional[str] = None

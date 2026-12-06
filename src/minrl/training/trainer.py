@@ -74,6 +74,31 @@ def _chunks(items, max_seqs: int, max_tokens: int):
     return out
 
 
+def padded(chunk) -> int:
+    """Tokens a micro-batch costs: every row is padded to its longest."""
+    return len(chunk) * max(_item_len(it) for it in chunk)
+
+def balanced_chunks(items, max_seqs: int, max_tokens: int):
+    """This rank's micro-batches after pooling every rank's items and dealing near-equal padded-token load."""
+    world, rank = dist.world_size(), dist.rank()
+    pooled = [None] * world
+    torch.distributed.all_gather_object(pooled, items)
+    every = sorted((it for part in pooled for it in part), key=_item_len)  # stable: same on every rank
+    chunks = _chunks(every, max_seqs, max_tokens)
+    if len(chunks) < world:
+        return None  # too few to deal; each rank keeps its own
+    cap = -(-len(chunks) // world)
+    load, mine = [0] * world, [[] for _ in range(world)]
+    # Longest-first greedy onto the least-loaded rank that still has room (ties -> lowest rank).
+    for i in sorted(range(len(chunks)), key=lambda i: -padded(chunks[i])):
+        r = min((r for r in range(world) if len(mine[r]) < cap), key=lambda r: (load[r], r))
+        mine[r].append(i)
+        load[r] += padded(chunks[i])
+    # Ascending length on each rank: the longest micro-batch runs last, so its backward is the
+    # longest window for the reduce-scatter that follows it to overlap with.
+    return [chunks[i] for i in sorted(mine[rank])]
+
+
 def _zero_adv(it):
     """Copy of an item with advantage 0: forward-only filler."""
     if isinstance(it, tuple):
@@ -191,6 +216,11 @@ class Trainer:
         )
 
     def train_step(self) -> Dict[str, float]:
+        if self.cfg.prefetch_params:
+            # Start this step's parameter all-gather now, so it overlaps waiting for the batch.
+            for m in self.model.modules():
+                if isinstance(m, dist.FSDPModule):
+                    m.unshard(async_op=True)
         # 1. collect experience -- fresh rollouts, or the next slice of a dataset
         with timer("wait"):
             batch = self.source.next_batch()
@@ -224,7 +254,6 @@ class Trainer:
                     "every rank must forward under FSDP"
                 )
 
-            self._fwd_tokens = _forwarded_tokens(items)
             # 3. loss + backward, one micro-batch at a time.  FSDP *averages*
             #    gradients across ranks, so each rank normalizes by its 1/world
             #    share of the global counts: the average then equals the gradient
@@ -235,9 +264,14 @@ class Trainer:
             total_loss = 0.0
             aux: Dict[str, float] = {}
             size = self.cfg.micro_batch_size
-            # Length-sorted: less padding, same step-wide gradient.
-            items = sorted(items, key=_item_len)
-            chunks = _chunks(items, size, self.cfg.micro_batch_tokens)
+            chunks = None
+            if world > 1 and self.cfg.balance_ranks:
+                with timer("balance"):
+                    chunks = balanced_chunks(items, size, self.cfg.micro_batch_tokens)
+            if chunks is None:
+                # Length-sorted: less padding, same step-wide gradient.
+                chunks = _chunks(sorted(items, key=_item_len), size, self.cfg.micro_batch_tokens)
+            self._fwd_tokens = sum(_forwarded_tokens(c) for c in chunks)
             if len(chunks) < (n := int(dist.max_all(len(chunks)))):  # FSDP ranks must match
                 chunks = _split_n(chunks, n)
             scaler = self._scaler
