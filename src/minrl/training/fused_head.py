@@ -138,6 +138,11 @@ class FusedHeadLoss(torch.autograd.Function):
                 torch.addmm(dw, z.T, hc[sl], out_dtype=torch.float32, alpha=1.0 / scale, out=dw)
                 del z
             loss = loss_fn(logp, ent).detach()
+            if w.dtype != torch.float32:
+                # Backward returns dw in w's dtype anyway; cast now so a [V, D] fp32 buffer (~0.9 GB
+                # at 150k vocab) is not held into backward. Bit-identical when the incoming grad is
+                # 1 (FSDP: no loss scaling); a scaled grad would be applied after this rounding.
+                dw = dw.to(w.dtype)
         ctx.save_for_backward(dh, dw)
         ctx.dtypes = (h.dtype, w.dtype)
         ctx.mark_non_differentiable(logp, ent, argmax)
@@ -147,7 +152,9 @@ class FusedHeadLoss(torch.autograd.Function):
     def backward(ctx, g, *_):
         dh, dw = ctx.saved_tensors
         h_dtype, w_dtype = ctx.dtypes
-        return (dh * g).to(h_dtype), (dw * g).to(w_dtype), None, None, None, None
+        # In place: dw is [V, D] float32 (~0.9 GB at 150k vocab) and is not needed after this,
+        # so an out-of-place `dw * g` would hold a second copy at the step's memory peak.
+        return dh.mul_(g).to(h_dtype), dw.mul_(g).to(w_dtype), None, None, None, None
 
 
 def zero_if_none(g: Optional[torch.Tensor], like: torch.Tensor) -> torch.Tensor:
