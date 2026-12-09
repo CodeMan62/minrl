@@ -55,7 +55,7 @@ from enviornments.gsm8k import GSM8K, GSM8K_SYSTEM_PROMPT, load_pairs  # noqa: E
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
+    p.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
     p.add_argument("--vllm-url", default="http://127.0.0.1:8000",
                    help="vLLM server URL without /v1")
     p.add_argument("--weight-transfer-host", default="127.0.0.1")
@@ -69,7 +69,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=3e-6)
     p.add_argument("--adam-eps", type=float, default=1e-8)
     p.add_argument("--max-new-tokens", type=int, default=1024)
-    p.add_argument("--micro-batch-size", type=int, default=1,
+    p.add_argument("--micro-batch-size", type=int, default=8,
                    help="memory knob only; the step's gradient is the same at any size")
     p.add_argument("--micro-batch-tokens", type=int, default=0,
                    help="also cap padded tokens per micro-batch (0 = count only)")
